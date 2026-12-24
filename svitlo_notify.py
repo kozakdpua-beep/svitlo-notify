@@ -39,6 +39,7 @@ BOT_COMMANDS = [
     {"command": "tomorrow", "description": "График на завтра"},
     {"command": "next", "description": "Ближайшее событие"},
     {"command": "schedule", "description": "График на сегодня и завтра"},
+    {"command": "notify", "description": "Время уведомления (напр. /notify 30)"},
 ]
 
 
@@ -154,7 +155,11 @@ def get_reference_now(group_data: dict[str, Any]) -> datetime:
 
 
 def load_state(state_path: Path) -> dict[str, Any]:
-    default_state: dict[str, Any] = {"sent": {}, "last_update_id": None}
+    default_state: dict[str, Any] = {
+        "sent": {},
+        "last_update_id": None,
+        "notify_before_minutes": None,
+    }
     if not state_path.is_file():
         return default_state
     try:
@@ -171,7 +176,17 @@ def load_state(state_path: Path) -> dict[str, Any]:
     )
     last_update_raw = payload.get("last_update_id")
     last_update_id = int(last_update_raw) if isinstance(last_update_raw, int) else None
-    return {"sent": sent, "last_update_id": last_update_id}
+    notify_raw = payload.get("notify_before_minutes")
+    notify_before_minutes = (
+        int(notify_raw)
+        if isinstance(notify_raw, int) and not isinstance(notify_raw, bool) and 1 <= notify_raw <= 240
+        else None
+    )
+    return {
+        "sent": sent,
+        "last_update_id": last_update_id,
+        "notify_before_minutes": notify_before_minutes,
+    }
 
 
 def save_state(state_path: Path, state: dict[str, Any], now: datetime) -> None:
@@ -195,6 +210,8 @@ def save_state(state_path: Path, state: dict[str, Any], now: datetime) -> None:
     out_payload: dict[str, Any] = {"sent": pruned}
     if isinstance(state.get("last_update_id"), int):
         out_payload["last_update_id"] = state["last_update_id"]
+    if isinstance(state.get("notify_before_minutes"), int):
+        out_payload["notify_before_minutes"] = state["notify_before_minutes"]
 
     state_path.parent.mkdir(parents=True, exist_ok=True)
     state_path.write_text(
@@ -395,6 +412,7 @@ def format_commands_help() -> str:
             "/tomorrow — график на завтра",
             "/next — ближайшее событие",
             "/schedule — график на сегодня и завтра",
+            "/notify [мин] — настроить время уведомления (напр. /notify 30)",
         ]
     )
 
@@ -444,7 +462,8 @@ def process_telegram_commands(
         text = (msg.get("text") or "").strip()
         if not text.startswith("/"):
             continue
-        cmd = text.split()[0].split("@", 1)[0].lower()
+        parts = text.split()
+        cmd = parts[0].split("@", 1)[0].lower()
 
         if cmd == "/today":
             reply = format_single_day_message(group_key, group_data, "today", "Сегодня")
@@ -459,6 +478,30 @@ def process_telegram_commands(
                 "📅 График отключений Yasno",
                 include_commands=True,
             )
+        elif cmd == "/notify":
+            current = state.get("notify_before_minutes") or cfg["notify_before"]
+            if len(parts) < 2:
+                reply = (
+                    f"⏱ Сейчас уведомления приходят за <b>{current} мин.</b> до события.\n"
+                    "Чтобы изменить, отправьте:\n"
+                    "<code>/notify 15</code>\n"
+                    "<code>/notify 30</code>\n"
+                    "<code>/notify 60</code>"
+                )
+            else:
+                try:
+                    minutes = int(parts[1])
+                    if not (1 <= minutes <= 240):
+                        raise ValueError("out of range")
+                except ValueError:
+                    reply = "Укажите число от 1 до 240, например: <code>/notify 30</code>"
+                else:
+                    state["notify_before_minutes"] = minutes
+                    state_changed = True
+                    reply = (
+                        f"✅ Готово! Теперь уведомления будут приходить за "
+                        f"<b>{minutes} мин.</b> до отключения и включения."
+                    )
         else:
             continue
 
@@ -505,16 +548,18 @@ def run_check(cfg: dict[str, Any], dry_run: bool = False) -> None:
     state = load_state(state_path)
     sent: dict[str, str] = state["sent"]
 
-    if dry_run:
-        print_console_schedule(group_key, group_data, intervals, now)
-
-    window_max = notify_before + WINDOW_BUFFER_MINUTES
-    matched = 0
     state_changed = False
-
     if not dry_run and cfg["bot_token"] and cfg["chat_id"]:
         if process_telegram_commands(cfg, group_data, events, now, state):
             state_changed = True
+
+    notify_before = state.get("notify_before_minutes") or cfg["notify_before"]
+    window_max = notify_before + WINDOW_BUFFER_MINUTES
+
+    if dry_run:
+        print_console_schedule(group_key, group_data, intervals, now)
+
+    matched = 0
 
     for event_type, event_dt in events:
         minutes_left = (event_dt - now).total_seconds() / 60.0
@@ -595,7 +640,10 @@ def main() -> int:
             run_test(cfg)
         elif args.register_commands:
             register_bot_commands(cfg["bot_token"])
-            print("[OK] Команды Telegram зарегистрированы: /today, /tomorrow, /next, /schedule.")
+            print(
+                "[OK] Команды Telegram зарегистрированы: "
+                "/today, /tomorrow, /next, /schedule, /notify."
+            )
         elif args.daemon:
             print(
                 f"Запущен режим --daemon (группа {cfg['group_key']}, "
