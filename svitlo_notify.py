@@ -32,8 +32,14 @@ STATUS_LABELS = {
     "EmergencyShutdowns": "экстренные отключения",
 }
 PRUNE_DAYS = 3
-WINDOW_BUFFER_MINUTES = 2
+WINDOW_BUFFER_MINUTES = 5
 DAEMON_INTERVAL_SECONDS = 60
+BOT_COMMANDS = [
+    {"command": "today", "description": "График на сегодня"},
+    {"command": "tomorrow", "description": "График на завтра"},
+    {"command": "next", "description": "Ближайшее событие"},
+    {"command": "schedule", "description": "График на сегодня и завтра"},
+]
 
 
 def load_dotenv(path: Path) -> None:
@@ -60,7 +66,7 @@ def get_config() -> dict[str, Any]:
     if not state_path.is_absolute():
         state_path = SCRIPT_DIR / state_path
     try:
-        notify_before = int(os.environ.get("NOTIFY_BEFORE_MINUTES", "15"))
+        notify_before = int(os.environ.get("NOTIFY_BEFORE_MINUTES", "60"))
     except ValueError as exc:
         raise ValueError("NOTIFY_BEFORE_MINUTES must be an integer") from exc
     return {
@@ -147,20 +153,30 @@ def get_reference_now(group_data: dict[str, Any]) -> datetime:
     return datetime.now(tz=timezone.utc)
 
 
-def load_state(state_path: Path) -> dict[str, str]:
+def load_state(state_path: Path) -> dict[str, Any]:
+    default_state: dict[str, Any] = {"sent": {}, "last_update_id": None}
     if not state_path.is_file():
-        return {}
+        return default_state
     try:
         payload = json.loads(state_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return {}
-    if isinstance(payload, dict) and isinstance(payload.get("sent"), dict):
-        return {str(k): str(v) for k, v in payload["sent"].items()}
-    return {}
+        return default_state
+    if not isinstance(payload, dict):
+        return default_state
+    sent_raw = payload.get("sent")
+    sent = (
+        {str(k): str(v) for k, v in sent_raw.items()}
+        if isinstance(sent_raw, dict)
+        else {}
+    )
+    last_update_raw = payload.get("last_update_id")
+    last_update_id = int(last_update_raw) if isinstance(last_update_raw, int) else None
+    return {"sent": sent, "last_update_id": last_update_id}
 
 
-def save_state(state_path: Path, sent: dict[str, str], now: datetime) -> None:
+def save_state(state_path: Path, state: dict[str, Any], now: datetime) -> None:
     cutoff = now - timedelta(days=PRUNE_DAYS)
+    sent: dict[str, str] = state.get("sent", {})
     pruned: dict[str, str] = {}
     for key, sent_at_str in sent.items():
         keep = True
@@ -176,35 +192,55 @@ def save_state(state_path: Path, sent: dict[str, str], now: datetime) -> None:
         if keep:
             pruned[key] = sent_at_str
 
+    out_payload: dict[str, Any] = {"sent": pruned}
+    if isinstance(state.get("last_update_id"), int):
+        out_payload["last_update_id"] = state["last_update_id"]
+
     state_path.parent.mkdir(parents=True, exist_ok=True)
     state_path.write_text(
-        json.dumps({"sent": pruned}, ensure_ascii=False, indent=2) + "\n",
+        json.dumps(out_payload, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
+
+
+def telegram_api_call(
+    bot_token: str, method: str, payload: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    if not bot_token:
+        raise ValueError("TELEGRAM_BOT_TOKEN must be set")
+    url = f"https://api.telegram.org/bot{bot_token}/{method}"
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Content-Type": "application/json"} if payload is not None else {}
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers=headers,
+        method="POST" if payload is not None else "GET",
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        result = json.loads(resp.read().decode("utf-8"))
+    if not result.get("ok"):
+        raise RuntimeError(f"Telegram API error ({method}): {result}")
+    return result
 
 
 def send_telegram_message(bot_token: str, chat_id: str, text: str) -> None:
     if not bot_token or not chat_id:
         raise ValueError("TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID must be set")
-    url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-    body = json.dumps(
+    telegram_api_call(
+        bot_token,
+        "sendMessage",
         {
             "chat_id": chat_id,
             "text": text,
             "parse_mode": "HTML",
             "disable_web_page_preview": True,
-        }
-    ).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=body,
-        headers={"Content-Type": "application/json"},
-        method="POST",
+        },
     )
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        result = json.loads(resp.read().decode("utf-8"))
-    if not result.get("ok"):
-        raise RuntimeError(f"Telegram API error: {result}")
+
+
+def register_bot_commands(bot_token: str) -> None:
+    telegram_api_call(bot_token, "setMyCommands", {"commands": BOT_COMMANDS})
 
 
 def format_event_message(
@@ -271,7 +307,12 @@ def format_day_lines(day: dict[str, Any] | None, label: str) -> list[str]:
     return lines
 
 
-def format_schedule_summary(group_key: str, group_data: dict[str, Any], header: str) -> str:
+def format_schedule_summary(
+    group_key: str,
+    group_data: dict[str, Any],
+    header: str,
+    include_commands: bool = False,
+) -> str:
     lines = [
         f"<b>{html.escape(header)}</b>",
         f"Адрес: {html.escape(ADDRESS_LABEL)}",
@@ -284,7 +325,149 @@ def format_schedule_summary(group_key: str, group_data: dict[str, Any], header: 
     if updated:
         lines.append("")
         lines.append(f"Обновлено: <code>{html.escape(str(updated))}</code>")
+    if include_commands:
+        lines.extend(["", format_commands_help()])
     return "\n".join(lines)
+
+
+def format_single_day_message(
+    group_key: str, group_data: dict[str, Any], day_key: str, label: str
+) -> str:
+    lines = [
+        f"<b>📅 График на {label.lower()}</b>",
+        f"Адрес: {html.escape(ADDRESS_LABEL)}",
+        f"Группа: <code>{html.escape(group_key)}</code>",
+        "",
+    ]
+    lines.extend(format_day_lines(group_data.get(day_key), label))
+    updated = group_data.get("updatedOn")
+    if updated:
+        lines.append("")
+        lines.append(f"Обновлено: <code>{html.escape(str(updated))}</code>")
+    return "\n".join(lines)
+
+
+def format_duration_ru(minutes_total: float) -> str:
+    mins = max(1, round(minutes_total))
+    hours, rem = divmod(mins, 60)
+    if hours and rem:
+        return f"{hours} ч. {rem} мин."
+    if hours:
+        return f"{hours} ч."
+    return f"{rem} мин."
+
+
+def format_next_event_message(
+    events: list[tuple[str, datetime]], now: datetime, group_key: str
+) -> str:
+    upcoming = [(etype, edt) for etype, edt in events if edt > now]
+    if not upcoming:
+        return (
+            "<b>ℹ️ Ближайших событий нет</b>\n"
+            f"Адрес: {html.escape(ADDRESS_LABEL)}\n"
+            f"Группа: <code>{html.escape(group_key)}</code>\n"
+            "В доступном графике плановые отключения/включения не найдены."
+        )
+    event_type, event_dt = upcoming[0]
+    minutes_left = (event_dt - now).total_seconds() / 60.0
+    time_str = event_dt.strftime("%H:%M")
+    date_note = f" ({event_dt.strftime('%d.%m')})" if event_dt.date() != now.date() else ""
+    duration_str = format_duration_ru(minutes_left)
+    if event_type == "off":
+        header = "⚡ <b>Ближайшее событие: отключение</b>"
+        action = f"Отключение в <b>{time_str}{date_note}</b> (через ~{duration_str})"
+    else:
+        header = "💡 <b>Ближайшее событие: включение</b>"
+        action = f"Включение в <b>{time_str}{date_note}</b> (через ~{duration_str})"
+    return (
+        f"{header}\n"
+        f"{action}\n"
+        f"Адрес: {html.escape(ADDRESS_LABEL)}\n"
+        f"Группа: <code>{html.escape(group_key)}</code>"
+    )
+
+
+def format_commands_help() -> str:
+    return "\n".join(
+        [
+            "<b>Быстрые команды:</b>",
+            "/today — график на сегодня",
+            "/tomorrow — график на завтра",
+            "/next — ближайшее событие",
+            "/schedule — график на сегодня и завтра",
+        ]
+    )
+
+
+def process_telegram_commands(
+    cfg: dict[str, Any],
+    group_data: dict[str, Any],
+    events: list[tuple[str, datetime]],
+    now: datetime,
+    state: dict[str, Any],
+) -> bool:
+    bot_token: str = cfg["bot_token"]
+    chat_id: str = cfg["chat_id"]
+    group_key: str = cfg["group_key"]
+    if not bot_token or not chat_id:
+        return False
+
+    payload: dict[str, Any] = {"timeout": 0, "allowed_updates": ["message"]}
+    last_update_id = state.get("last_update_id")
+    if isinstance(last_update_id, int):
+        payload["offset"] = last_update_id + 1
+
+    try:
+        result = telegram_api_call(bot_token, "getUpdates", payload)
+    except (urllib.error.URLError, TimeoutError, RuntimeError, ValueError) as exc:
+        print(f"[WARN] Не удалось получить команды Telegram: {exc}", file=sys.stderr)
+        return False
+
+    updates = result.get("result") or []
+    if not updates:
+        return False
+
+    state_changed = False
+    max_update_id = last_update_id
+    for upd in updates:
+        upd_id = upd.get("update_id")
+        if isinstance(upd_id, int):
+            if max_update_id is None or upd_id > max_update_id:
+                max_update_id = upd_id
+                state_changed = True
+        msg = upd.get("message")
+        if not isinstance(msg, dict):
+            continue
+        chat = msg.get("chat") or {}
+        if str(chat.get("id", "")) != chat_id:
+            continue
+        text = (msg.get("text") or "").strip()
+        if not text.startswith("/"):
+            continue
+        cmd = text.split()[0].split("@", 1)[0].lower()
+
+        if cmd == "/today":
+            reply = format_single_day_message(group_key, group_data, "today", "Сегодня")
+        elif cmd == "/tomorrow":
+            reply = format_single_day_message(group_key, group_data, "tomorrow", "Завтра")
+        elif cmd == "/next":
+            reply = format_next_event_message(events, now, group_key)
+        elif cmd in ("/schedule", "/start", "/help"):
+            reply = format_schedule_summary(
+                group_key,
+                group_data,
+                "📅 График отключений Yasno",
+                include_commands=True,
+            )
+        else:
+            continue
+
+        send_telegram_message(bot_token, chat_id, reply)
+        print(f"[CMD] Ответ на команду {cmd}")
+
+    if max_update_id is not None and max_update_id != last_update_id:
+        state["last_update_id"] = max_update_id
+    return state_changed
 
 
 def print_console_schedule(
@@ -319,7 +502,8 @@ def run_check(cfg: dict[str, Any], dry_run: bool = False) -> None:
     now = get_reference_now(group_data)
     intervals = parse_definite_intervals(group_data)
     events = build_events(intervals)
-    sent = load_state(state_path)
+    state = load_state(state_path)
+    sent: dict[str, str] = state["sent"]
 
     if dry_run:
         print_console_schedule(group_key, group_data, intervals, now)
@@ -327,6 +511,10 @@ def run_check(cfg: dict[str, Any], dry_run: bool = False) -> None:
     window_max = notify_before + WINDOW_BUFFER_MINUTES
     matched = 0
     state_changed = False
+
+    if not dry_run and cfg["bot_token"] and cfg["chat_id"]:
+        if process_telegram_commands(cfg, group_data, events, now, state):
+            state_changed = True
 
     for event_type, event_dt in events:
         minutes_left = (event_dt - now).total_seconds() / 60.0
@@ -354,7 +542,7 @@ def run_check(cfg: dict[str, Any], dry_run: bool = False) -> None:
             )
     else:
         if state_changed or state_path.is_file():
-            save_state(state_path, sent, now)
+            save_state(state_path, state, now)
         if matched == 0:
             print(
                 f"[OK] {now.strftime('%Y-%m-%d %H:%M:%S')} — группа {group_key}, "
@@ -388,6 +576,11 @@ def main() -> int:
         help="Send a test Telegram message with today's schedule.",
     )
     mode.add_argument(
+        "--register-commands",
+        action="store_true",
+        help="Register quick bot commands (/today, /tomorrow, /next, /schedule) in Telegram menu.",
+    )
+    mode.add_argument(
         "--daemon",
         action="store_true",
         help=f"Run continuously, checking every {DAEMON_INTERVAL_SECONDS} seconds.",
@@ -400,6 +593,9 @@ def main() -> int:
             run_check(cfg, dry_run=True)
         elif args.test:
             run_test(cfg)
+        elif args.register_commands:
+            register_bot_commands(cfg["bot_token"])
+            print("[OK] Команды Telegram зарегистрированы: /today, /tomorrow, /next, /schedule.")
         elif args.daemon:
             print(
                 f"Запущен режим --daemon (группа {cfg['group_key']}, "

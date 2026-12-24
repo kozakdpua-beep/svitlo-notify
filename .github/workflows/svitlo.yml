@@ -2,7 +2,7 @@ name: Yasno Svitlo Telegram Notifier
 
 on:
   schedule:
-    - cron: "*/5 * * * *"
+    - cron: "*/30 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -38,7 +38,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           GROUP_KEY: "14.1"
-          NOTIFY_BEFORE_MINUTES: "15"
+          NOTIFY_BEFORE_MINUTES: "60"
         run: python svitlo_notify.py
 
       - name: Save notification state
