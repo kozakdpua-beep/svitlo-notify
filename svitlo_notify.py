@@ -447,6 +447,7 @@ def process_telegram_commands(
 
     state_changed = False
     max_update_id = last_update_id
+    pending_commands: list[tuple[str, list[str]]] = []
     for upd in updates:
         upd_id = upd.get("update_id")
         if isinstance(upd_id, int):
@@ -464,7 +465,22 @@ def process_telegram_commands(
             continue
         parts = text.split()
         cmd = parts[0].split("@", 1)[0].lower()
+        if cmd in ("/today", "/tomorrow", "/next", "/schedule", "/start", "/help", "/notify"):
+            pending_commands.append((cmd, parts))
 
+    has_other_commands = any(cmd != "/start" for cmd, _ in pending_commands)
+    deduped_rev: list[tuple[str, list[str]]] = []
+    seen_cmds: set[str] = set()
+    for cmd, parts in reversed(pending_commands):
+        if cmd == "/start" and has_other_commands:
+            continue
+        if cmd in seen_cmds:
+            continue
+        seen_cmds.add(cmd)
+        deduped_rev.append((cmd, parts))
+    commands_to_run = list(reversed(deduped_rev))
+
+    for cmd, parts in commands_to_run:
         if cmd == "/today":
             reply = format_single_day_message(group_key, group_data, "today", "Сегодня")
         elif cmd == "/tomorrow":
@@ -510,6 +526,14 @@ def process_telegram_commands(
 
     if max_update_id is not None and max_update_id != last_update_id:
         state["last_update_id"] = max_update_id
+        try:
+            telegram_api_call(
+                bot_token,
+                "getUpdates",
+                {"offset": max_update_id + 1, "timeout": 0},
+            )
+        except (urllib.error.URLError, TimeoutError, RuntimeError, ValueError) as exc:
+            print(f"[WARN] Не удалось подтвердить update_id в Telegram: {exc}", file=sys.stderr)
     return state_changed
 
 
@@ -605,6 +629,72 @@ def run_test(cfg: dict[str, Any]) -> None:
     print(f"[OK] Тестовое сообщение отправлено в чат {cfg['chat_id']}.")
 
 
+def run_daemon(cfg: dict[str, Any]) -> None:
+    group_key = cfg["group_key"]
+    state_path: Path = cfg["state_path"]
+    cmd_poll_seconds = 3
+    print(
+        f"Запущен режим --daemon (группа {group_key}, "
+        f"за {cfg['notify_before']} мин., "
+        f"обновление графика каждые {DAEMON_INTERVAL_SECONDS} сек., "
+        f"опрос команд каждые {cmd_poll_seconds} сек.)."
+    )
+    last_schedule_fetch = 0.0
+    group_data: dict[str, Any] | None = None
+    intervals: list[tuple[datetime, datetime]] = []
+    events: list[tuple[str, datetime]] = []
+
+    while True:
+        try:
+            now_mono = time.monotonic()
+            state = load_state(state_path)
+            state_changed = False
+            schedule_refreshed = False
+
+            if group_data is None or (now_mono - last_schedule_fetch) >= DAEMON_INTERVAL_SECONDS:
+                group_data = fetch_group_schedule(group_key)
+                intervals = parse_definite_intervals(group_data)
+                events = build_events(intervals)
+                last_schedule_fetch = now_mono
+                schedule_refreshed = True
+
+            now = get_reference_now(group_data)
+            if cfg["bot_token"] and cfg["chat_id"]:
+                if process_telegram_commands(cfg, group_data, events, now, state):
+                    state_changed = True
+
+            if schedule_refreshed or state_changed:
+                notify_before = state.get("notify_before_minutes") or cfg["notify_before"]
+                window_max = notify_before + WINDOW_BUFFER_MINUTES
+                sent: dict[str, str] = state["sent"]
+                matched = 0
+                for event_type, event_dt in events:
+                    minutes_left = (event_dt - now).total_seconds() / 60.0
+                    key = f"{event_type}|{event_dt.isoformat()}"
+                    if not (1 <= minutes_left <= window_max):
+                        continue
+                    matched += 1
+                    if key in sent:
+                        continue
+                    msg = format_event_message(event_type, event_dt, minutes_left, group_key, now)
+                    send_telegram_message(cfg["bot_token"], cfg["chat_id"], msg)
+                    sent[key] = now.isoformat()
+                    state_changed = True
+                    print(f"[SENT] {key} (осталось {minutes_left:.1f} мин.)")
+
+                if schedule_refreshed and matched == 0:
+                    print(
+                        f"[OK] {now.strftime('%Y-%m-%d %H:%M:%S')} — группа {group_key}, "
+                        f"событий в окне 1..{window_max} мин. нет."
+                    )
+
+            if state_changed or (schedule_refreshed and state_path.is_file()):
+                save_state(state_path, state, now)
+        except (urllib.error.URLError, TimeoutError, RuntimeError, ValueError, KeyError) as exc:
+            print(f"[ERROR] {exc}", file=sys.stderr)
+        time.sleep(cmd_poll_seconds)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Telegram notifications before Yasno power outages/restorations."
@@ -623,12 +713,12 @@ def main() -> int:
     mode.add_argument(
         "--register-commands",
         action="store_true",
-        help="Register quick bot commands (/today, /tomorrow, /next, /schedule) in Telegram menu.",
+        help="Register quick bot commands (/today, /tomorrow, /next, /schedule, /notify) in Telegram menu.",
     )
     mode.add_argument(
         "--daemon",
         action="store_true",
-        help=f"Run continuously, checking every {DAEMON_INTERVAL_SECONDS} seconds.",
+        help=f"Run continuously (schedule every {DAEMON_INTERVAL_SECONDS}s, commands every 3s).",
     )
     args = parser.parse_args()
 
@@ -645,16 +735,7 @@ def main() -> int:
                 "/today, /tomorrow, /next, /schedule, /notify."
             )
         elif args.daemon:
-            print(
-                f"Запущен режим --daemon (группа {cfg['group_key']}, "
-                f"за {cfg['notify_before']} мин., интервал {DAEMON_INTERVAL_SECONDS} сек.)."
-            )
-            while True:
-                try:
-                    run_check(cfg, dry_run=False)
-                except (urllib.error.URLError, TimeoutError, RuntimeError, ValueError, KeyError) as exc:
-                    print(f"[ERROR] {exc}", file=sys.stderr)
-                time.sleep(DAEMON_INTERVAL_SECONDS)
+            run_daemon(cfg)
         else:
             run_check(cfg, dry_run=False)
     except (urllib.error.URLError, TimeoutError, RuntimeError, ValueError, KeyError) as exc:
